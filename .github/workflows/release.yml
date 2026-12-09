@@ -1,0 +1,38 @@
+# Push a tag like v0.3.0 (same as `version` in Cargo.toml) to build binaries and publish a GitHub Release.
+# Kodagen's in-app updater downloads the asset named kodagen-<os>-<arch>[.exe] from the latest release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: kodagen-macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, asset: kodagen-macos-x86_64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: kodagen-linux-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: kodagen-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/kodagen
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" "${{ matrix.asset }}"
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
