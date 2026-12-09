@@ -23,6 +23,12 @@ struct Settings {
     disabled: Vec<String>,
     #[serde(default)]
     no_update_check: bool,
+    /// Project folders shown in the sidebar, in order.
+    #[serde(default)]
+    projects: Vec<String>,
+    /// Projects whose session list is unfolded.
+    #[serde(default)]
+    expanded: Vec<String>,
 }
 
 impl Default for Settings {
@@ -35,6 +41,8 @@ impl Default for Settings {
             recent_dirs: vec![],
             disabled: vec![],
             no_update_check: false,
+            projects: vec![],
+            expanded: vec![],
         }
     }
 }
@@ -55,26 +63,44 @@ struct Session {
     id: u64,
     title: String,
     workdir: String,
+    #[serde(default)]
+    extra_dirs: Vec<String>,
     history: Vec<Msg>,
     log: Vec<Line>,
+}
+
+/// Saved session as listed in the sidebar.
+struct SessionInfo {
+    id: u64,
+    title: String,
+    workdir: String,
+}
+
+/// Folder paths compare equal regardless of a trailing separator.
+fn same_dir(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
+}
+
+fn dir_name(d: &str) -> String {
+    std::path::Path::new(d).file_name().map_or(d.to_string(), |n| n.to_string_lossy().to_string())
 }
 
 fn sessions_dir() -> Option<PathBuf> {
     eframe::storage_dir("Kodagen").map(|d| d.join("sessions"))
 }
 
-/// (id, title), newest first.
+/// Newest first.
 // ponytail: parses every session file at startup; fine for hundreds, add an index file if it grows to thousands.
-fn list_sessions() -> Vec<(u64, String)> {
+fn list_sessions() -> Vec<SessionInfo> {
     let Some(dir) = sessions_dir() else { return vec![] };
-    let mut out: Vec<(u64, String)> = std::fs::read_dir(dir)
+    let mut out: Vec<SessionInfo> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
-        .map(|s| (s.id, s.title))
+        .map(|s| SessionInfo { id: s.id, title: s.title, workdir: s.workdir })
         .collect();
-    out.sort_by_key(|s| std::cmp::Reverse(s.0));
+    out.sort_by_key(|s| std::cmp::Reverse(s.id));
     out
 }
 
@@ -92,6 +118,7 @@ struct Chat {
     id: Option<u64>,
     title: String,
     workdir: String,
+    extra_dirs: Vec<String>,
     history: Vec<Msg>,
     log: Vec<Line>,
     input: String,
@@ -154,6 +181,7 @@ impl Chat {
             id,
             title: self.title.clone(),
             workdir: self.workdir.clone(),
+            extra_dirs: self.extra_dirs.clone(),
             history: std::mem::take(&mut self.history),
             log: std::mem::take(&mut self.log),
         };
@@ -168,7 +196,7 @@ impl Chat {
     fn load(id: u64) -> Option<Chat> {
         let b = std::fs::read(sessions_dir()?.join(format!("{id}.json"))).ok()?;
         let s: Session = serde_json::from_slice(&b).ok()?;
-        Some(Chat { id: Some(s.id), title: s.title, workdir: s.workdir, history: s.history, log: s.log, ..Default::default() })
+        Some(Chat { id: Some(s.id), title: s.title, workdir: s.workdir, extra_dirs: s.extra_dirs, history: s.history, log: s.log, ..Default::default() })
     }
 }
 
@@ -177,7 +205,7 @@ struct App {
     chats: Vec<Chat>,
     active: usize,
     show_settings: bool,
-    sessions: Vec<(u64, String)>,
+    sessions: Vec<SessionInfo>,
     ext: ExtPanel,
     md: std::cell::RefCell<egui_commonmark::CommonMarkCache>,
     update: update::State,
@@ -196,7 +224,19 @@ struct ExtPanel {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let s: Settings = cc.storage.and_then(|st| eframe::get_value(st, "settings")).unwrap_or_default();
+        let mut s: Settings = cc.storage.and_then(|st| eframe::get_value(st, "settings")).unwrap_or_default();
+        if s.projects.is_empty() {
+            // First start with projects: seed from the folders used before.
+            s.projects = std::iter::once(s.workdir.clone())
+                .chain(s.recent_dirs.iter().cloned())
+                .filter(|d| std::path::Path::new(d).is_dir())
+                .fold(vec![], |mut v, d| {
+                    if !v.iter().any(|x| same_dir(x, &d)) {
+                        v.push(d);
+                    }
+                    v
+                });
+        }
         let mut update = update::State::default();
         update::cleanup_old_exe();
         if !s.no_update_check {
@@ -236,6 +276,7 @@ impl App {
             return;
         }
         let wd = c.workdir.clone();
+        let extra_dirs = c.extra_dirs.iter().map(PathBuf::from).filter(|d| d.is_dir()).collect();
         c.input.clear();
         if c.title.is_empty() {
             c.title = text.lines().next().unwrap_or("").chars().take(60).collect();
@@ -245,6 +286,7 @@ impl App {
         let job = agent::Job {
             provider: p,
             workdir: workdir.canonicalize().unwrap_or(workdir),
+            extra_dirs,
             history: c.history.clone(),
             auto_approve,
             sub: false,
@@ -255,9 +297,7 @@ impl App {
         c.rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || agent::run(job, tx, move || ctx.request_repaint()));
-        self.s.recent_dirs.retain(|d| *d != wd);
-        self.s.recent_dirs.insert(0, wd);
-        self.s.recent_dirs.truncate(8);
+        self.add_project(wd);
     }
 
     fn poll_all(&mut self) {
@@ -288,13 +328,39 @@ impl App {
         }
     }
 
+    /// New chat in the active chat's folder.
     fn new_chat(&mut self) {
+        let wd = self.chat().workdir.clone();
+        self.new_chat_in(wd);
+    }
+
+    /// New chat in `dir`; reuses the active tab if it is still blank.
+    fn new_chat_in(&mut self, dir: String) {
+        if !self.s.expanded.iter().any(|d| same_dir(d, &dir)) {
+            self.s.expanded.push(dir.clone());
+        }
         if self.chat().is_blank() {
+            self.chat().workdir = dir;
             return;
         }
-        let wd = self.chat().workdir.clone();
-        self.chats.push(Chat::new(wd));
+        self.chats.push(Chat::new(dir));
         self.active = self.chats.len() - 1;
+    }
+
+    fn add_project(&mut self, dir: String) {
+        if !self.s.projects.iter().any(|d| same_dir(d, &dir)) {
+            self.s.projects.push(dir);
+        }
+    }
+
+    /// Folder picker -> new project with a fresh chat in it.
+    fn pick_project(&mut self) {
+        let start = self.chats[self.active].workdir.clone();
+        if let Some(p) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
+            let d = p.display().to_string();
+            self.add_project(d.clone());
+            self.new_chat_in(d);
+        }
     }
 
     /// Closes an idle tab (a running one must finish first). The last tab is reset instead.
@@ -547,9 +613,135 @@ fn diff_view(ui: &mut egui::Ui, d: &str) {
         });
 }
 
+enum RowAct {
+    Open,
+    Add,
+    Remove,
+}
+
+enum SideAct {
+    Toggle(String),
+    NewIn(String),
+    RemoveProject(usize),
+    Switch(usize),
+    Close(usize),
+    Load(u64),
+    Delete(u64),
+}
+
+/// Clickable sidebar row with up to two icon buttons on the right that show on hover.
+/// Returns (row clicked, index of icon clicked, response).
+fn side_row(ui: &mut egui::Ui, selected: bool, icons: &[&str]) -> (bool, Option<usize>, egui::Response) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let p = ui.painter();
+    if selected || resp.hovered() {
+        p.rect_filled(rect, 8, if selected { theme::ACCENT_BG } else { theme::CARD });
+    }
+    let mut hit = None;
+    if resp.hovered() {
+        for (i, icon) in icons.iter().enumerate() {
+            let r = egui::Rect::from_min_size(rect.right_top() - egui::vec2(26.0 * (i + 1) as f32, 0.0), egui::vec2(26.0, 30.0));
+            let over = resp.hover_pos().is_some_and(|pos| r.contains(pos));
+            let c = if over { if *icon == "🗑" || *icon == "✕" { theme::RED } else { egui::Color32::WHITE } } else { theme::MUTED };
+            p.text(r.center(), egui::Align2::CENTER_CENTER, *icon, egui::FontId::proportional(13.0), c);
+            if over {
+                hit = Some(i);
+            }
+        }
+    }
+    let clicked = resp.clicked();
+    (clicked && hit.is_none(), hit.filter(|_| clicked), resp)
+}
+
+/// "name ›" (or "name ⌄" when unfolded), like Claude Code's project list.
+fn project_row(ui: &mut egui::Ui, dir: &str, open: bool, has_active: bool) -> Option<RowAct> {
+    let (main, icon, resp) = side_row(ui, false, &["✕", "＋"]);
+    let rect = resp.rect;
+    let p = ui.painter();
+    let name = dir_name(dir);
+    let color = if has_active { egui::Color32::WHITE } else { theme::TEXT };
+    let galley = p.layout_no_wrap(truncate(&name, 22), egui::FontId::proportional(14.5), color);
+    let pos = rect.left_center() + egui::vec2(8.0, -galley.size().y / 2.0);
+    let end = pos.x + galley.size().x;
+    p.galley(pos, galley, color);
+    // Chevron, drawn with lines so it doesn't depend on font glyphs.
+    let c = egui::pos2(end + 12.0, rect.center().y);
+    let st = egui::Stroke::new(1.6, theme::MUTED);
+    if open {
+        p.line_segment([c + egui::vec2(-4.0, -2.0), c + egui::vec2(0.0, 2.0)], st);
+        p.line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(4.0, -2.0)], st);
+    } else {
+        p.line_segment([c + egui::vec2(-2.0, -4.0), c + egui::vec2(2.0, 0.0)], st);
+        p.line_segment([c + egui::vec2(2.0, 0.0), c + egui::vec2(-2.0, 4.0)], st);
+    }
+    resp.on_hover_text(format!("{dir}\n＋ sesi baru · ✕ hapus dari daftar (file tidak dihapus)"));
+    match (main, icon) {
+        (true, _) => Some(RowAct::Open),
+        (_, Some(0)) => Some(RowAct::Remove),
+        (_, Some(1)) => Some(RowAct::Add),
+        _ => None,
+    }
+}
+
 impl App {
+    /// Open tabs, then saved sessions, whose folder matches `filter`; indented under a project.
+    fn session_rows(&self, ui: &mut egui::Ui, filter: impl Fn(&str) -> bool, act: &mut Option<SideAct>) {
+        let mut any = false;
+        for (i, c) in self.chats.iter().enumerate() {
+            if !filter(&c.workdir) || (c.is_blank() && i != self.active) {
+                continue;
+            }
+            any = true;
+            let can_close = !c.busy() && (self.chats.len() > 1 || !c.is_blank());
+            let (main, icon, resp) = side_row(ui, i == self.active, if can_close { &["✕"] } else { &[] });
+            let p = ui.painter();
+            // Status: ! = waiting for approval, spinner = running, dot = open & idle.
+            let dot = resp.rect.left_center() + egui::vec2(24.0, 0.0);
+            if c.confirm.is_some() {
+                p.circle_filled(dot, 7.0, theme::AMBER);
+                p.text(dot, egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(11.0), theme::BG);
+            } else if c.busy() {
+                let t = ui.input(|i| i.time) as f32 * 4.0;
+                p.circle_stroke(dot, 5.5, egui::Stroke::new(1.0, theme::BORDER));
+                p.line_segment([dot, dot + 5.5 * egui::vec2(t.cos(), t.sin())], egui::Stroke::new(2.0, theme::ACCENT));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            } else {
+                p.circle_filled(dot, 3.5, if c.log.is_empty() { theme::BORDER } else { theme::GREEN });
+            }
+            let color = if i == self.active { egui::Color32::WHITE } else { theme::TEXT };
+            p.text(resp.rect.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, truncate(c.title(), 22), egui::FontId::proportional(13.5), color);
+            let tip = if c.confirm.is_some() { "Menunggu izin Anda" } else if c.busy() { "Agent sedang bekerja" } else { "Terbuka" };
+            let key = if i < 9 { format!(" · Ctrl+{}", i + 1) } else { String::new() };
+            resp.on_hover_text(format!("{}\n{tip}{key}", c.title()));
+            if main {
+                *act = Some(SideAct::Switch(i));
+            } else if icon == Some(0) {
+                *act = Some(SideAct::Close(i));
+            }
+        }
+        for s in &self.sessions {
+            if !filter(&s.workdir) || self.chats.iter().any(|c| c.id == Some(s.id)) {
+                continue;
+            }
+            any = true;
+            let (main, icon, resp) = side_row(ui, false, &["🗑"]);
+            ui.painter().text(resp.rect.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, truncate(&s.title, 22), egui::FontId::proportional(13.5), theme::MUTED);
+            resp.on_hover_text(s.title.as_str());
+            if main {
+                *act = Some(SideAct::Load(s.id));
+            } else if icon == Some(0) {
+                *act = Some(SideAct::Delete(s.id));
+            }
+        }
+        if !any {
+            ui.horizontal(|ui| {
+                ui.add_space(30.0);
+                ui.label(egui::RichText::new("Belum ada sesi").small().color(theme::MUTED));
+            });
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let busy = self.chats[self.active].busy();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("◆").size(22.0).color(theme::ACCENT));
@@ -563,130 +755,65 @@ impl App {
         }
         self.update.banner(ui, ctx);
 
-        section_label(ui, "FOLDER KERJA");
-        let recent = self.s.recent_dirs.clone();
-        let c = &mut self.chats[self.active];
-        card(theme::CARD).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let name = std::path::Path::new(&c.workdir)
-                .file_name()
-                .map_or(c.workdir.clone(), |n| n.to_string_lossy().to_string());
-            ui.label(egui::RichText::new(name).strong());
-            ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut c.workdir).desired_width(f32::INFINITY).font(egui::TextStyle::Small),
-            );
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new("Pilih…")).clicked()
-                    && let Some(p) = rfd::FileDialog::new().set_directory(&c.workdir).pick_folder()
-                {
-                    c.workdir = p.display().to_string();
+        ui.horizontal(|ui| {
+            section_label(ui, "PROJECT");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("＋").on_hover_text("Tambah project (pilih folder)").clicked() {
+                    self.pick_project();
                 }
-                ui.add_enabled_ui(!busy && !recent.is_empty(), |ui| {
-                    ui.menu_button("🕘 Terakhir", |ui| {
-                        for d in recent {
-                            if ui.button(&d).clicked() {
-                                c.workdir = d;
-                                ui.close();
-                            }
-                        }
-                    });
-                });
             });
         });
-
-        section_label(ui, "SESI AKTIF");
-        let mut switch = None;
-        let mut close = None;
-        for (i, c) in self.chats.iter().enumerate() {
-            let current = i == self.active;
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-            let x = egui::Rect::from_min_size(rect.right_top() - egui::vec2(28.0, 0.0), egui::vec2(28.0, 30.0));
-            let can_close = !c.busy() && (self.chats.len() > 1 || !c.is_blank());
-            let over_x = can_close && resp.hover_pos().is_some_and(|p| x.contains(p));
-            let p = ui.painter();
-            if current || resp.hovered() {
-                p.rect_filled(rect, 8, if current { theme::ACCENT_BG } else { theme::CARD });
-            }
-            // Status: ! = waiting for approval, spinner = running, dot = idle.
-            let dot = rect.left_center() + egui::vec2(14.0, 0.0);
-            if c.confirm.is_some() {
-                p.circle_filled(dot, 8.0, theme::AMBER);
-                p.text(dot, egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), theme::BG);
-            } else if c.busy() {
-                let t = ui.input(|i| i.time) as f32 * 4.0;
-                p.circle_stroke(dot, 6.0, egui::Stroke::new(1.0, theme::BORDER));
-                p.line_segment([dot, dot + 6.0 * egui::vec2(t.cos(), t.sin())], egui::Stroke::new(2.0, theme::ACCENT));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-            } else {
-                p.circle_filled(dot, 3.5, if c.log.is_empty() { theme::BORDER } else { theme::GREEN });
-            }
-            let color = if current { egui::Color32::WHITE } else { theme::TEXT };
-            p.text(rect.left_center() + egui::vec2(28.0, 0.0), egui::Align2::LEFT_CENTER, truncate(c.title(), 24), egui::FontId::proportional(13.5), color);
-            if resp.hovered() && can_close {
-                p.text(x.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), if over_x { theme::RED } else { theme::MUTED });
-            }
-            if resp.clicked() {
-                if over_x { close = Some(i) } else { switch = Some(i) }
-            }
-            let tip = if c.confirm.is_some() { "Menunggu izin Anda" } else if c.busy() { "Agent sedang bekerja" } else { "Siap" };
-            resp.on_hover_text(format!("{}\n{}\n{tip}{}", c.title(), c.workdir, if i < 9 { format!(" · Ctrl+{}", i + 1) } else { String::new() }));
-        }
-        if let Some(i) = switch {
-            self.active = i;
-        }
-        if let Some(i) = close {
-            self.close_chat(i);
-        }
-
-        section_label(ui, "RIWAYAT");
         let bottom_h = 110.0;
-        let mut load = None;
-        let mut delete = None;
+        let mut act = None;
         egui::ScrollArea::vertical().max_height((ui.available_height() - bottom_h).max(60.0)).show(ui, |ui| {
-            if self.sessions.is_empty() {
-                ui.label(egui::RichText::new("Belum ada percakapan.").color(theme::MUTED));
+            if self.s.projects.is_empty() {
+                ui.label(egui::RichText::new("Belum ada project. Klik ＋ untuk memilih folder.").color(theme::MUTED));
             }
-            for (id, title) in &self.sessions {
-                let open = self.chats.iter().find(|c| c.id == Some(*id));
-                let current = self.chats[self.active].id == Some(*id);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
-                let trash = egui::Rect::from_min_size(rect.right_top() - egui::vec2(28.0, 0.0), egui::vec2(28.0, 30.0));
-                let can_delete = !open.is_some_and(|c| c.busy());
-                let over_trash = can_delete && resp.hover_pos().is_some_and(|p| trash.contains(p));
-                let p = ui.painter();
-                if current || resp.hovered() {
-                    p.rect_filled(rect, 8, if current { theme::ACCENT_BG } else { theme::CARD });
+            for (pi, dir) in self.s.projects.iter().enumerate() {
+                let open = self.s.expanded.iter().any(|d| same_dir(d, dir));
+                let has_active = same_dir(&self.chats[self.active].workdir, dir);
+                if let Some(a) = project_row(ui, dir, open, has_active) {
+                    act = Some(match a {
+                        RowAct::Open => SideAct::Toggle(dir.clone()),
+                        RowAct::Add => SideAct::NewIn(dir.clone()),
+                        RowAct::Remove => SideAct::RemoveProject(pi),
+                    });
                 }
-                let color = if current { egui::Color32::WHITE } else if open.is_some() { theme::TEXT } else { theme::MUTED };
-                p.text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, truncate(title, 28), egui::FontId::proportional(13.5), color);
-                if resp.hovered() && can_delete {
-                    let tc = if over_trash { theme::RED } else { theme::MUTED };
-                    p.text(trash.center(), egui::Align2::CENTER_CENTER, "🗑", egui::FontId::proportional(13.0), tc);
+                if open {
+                    self.session_rows(ui, |d| same_dir(d, dir), &mut act);
                 }
-                if resp.clicked() {
-                    if over_trash { delete = Some(*id) } else { load = Some(*id) }
-                }
-                resp.on_hover_text(title.as_str());
+            }
+            // Sessions whose folder is not (or no longer) a project.
+            let projects = &self.s.projects;
+            let orphan = |d: &str| !projects.iter().any(|p| same_dir(p, d));
+            if self.chats.iter().any(|c| orphan(&c.workdir) && !c.is_blank()) || self.sessions.iter().any(|s| orphan(&s.workdir)) {
+                section_label(ui, "LAINNYA");
+                self.session_rows(ui, orphan, &mut act);
             }
         });
-        if let Some(id) = load {
-            self.open_session(id);
-        }
-        if let Some(id) = delete {
-            if let Some(d) = sessions_dir() {
-                let _ = std::fs::remove_file(d.join(format!("{id}.json")));
-            }
-            if let Some(i) = self.chats.iter().position(|c| c.id == Some(id)) {
-                self.chats[i].id = None;
-                if self.chats[i].busy() {
-                } else if self.chats.len() > 1 {
-                    self.close_chat(i);
+        match act {
+            Some(SideAct::Toggle(d)) => {
+                if let Some(i) = self.s.expanded.iter().position(|x| same_dir(x, &d)) {
+                    self.s.expanded.remove(i);
                 } else {
-                    self.chats[0] = Chat::new(self.chats[0].workdir.clone());
+                    self.s.expanded.push(d);
                 }
             }
-            self.sessions = list_sessions();
+            Some(SideAct::NewIn(d)) => self.new_chat_in(d),
+            Some(SideAct::RemoveProject(i)) => {
+                let d = self.s.projects.remove(i);
+                self.s.expanded.retain(|x| !same_dir(x, &d));
+            }
+            Some(SideAct::Switch(i)) => self.active = i,
+            Some(SideAct::Close(i)) => self.close_chat(i),
+            Some(SideAct::Load(id)) => self.open_session(id),
+            Some(SideAct::Delete(id)) => {
+                if let Some(d) = sessions_dir() {
+                    let _ = std::fs::remove_file(d.join(format!("{id}.json")));
+                }
+                self.sessions = list_sessions();
+            }
+            None => {}
         }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -707,6 +834,38 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(truncate(self.chats[self.active].title(), 50)).size(16.0).strong());
+            // Folder of this session + extra folders (like Claude Code's /add-dir).
+            let c = &mut self.chats[self.active];
+            let n = c.extra_dirs.len();
+            let label = if n == 0 { format!("📁 {}", dir_name(&c.workdir)) } else { format!("📁 {} +{n}", dir_name(&c.workdir)) };
+            ui.add_enabled_ui(!c.busy(), |ui| {
+                ui.menu_button(egui::RichText::new(label).color(theme::MUTED), |ui| {
+                    ui.label(egui::RichText::new("Folder kerja").small().color(theme::MUTED));
+                    ui.label(egui::RichText::new(&c.workdir).monospace());
+                    ui.separator();
+                    ui.label(egui::RichText::new("Folder tambahan (agent boleh baca/tulis di sini juga)").small().color(theme::MUTED));
+                    let mut remove = None;
+                    for (i, d) in c.extra_dirs.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(d).monospace());
+                            if ui.small_button("✕").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        c.extra_dirs.remove(i);
+                    }
+                    if ui.button("＋ Tambah folder…").clicked()
+                        && let Some(p) = rfd::FileDialog::new().set_directory(&c.workdir).pick_folder()
+                    {
+                        let d = p.display().to_string();
+                        if !same_dir(&d, &c.workdir) && !c.extra_dirs.iter().any(|x| same_dir(x, &d)) {
+                            c.extra_dirs.push(d);
+                        }
+                    }
+                });
+            });
             // Background tabs waiting for approval: one click jumps there.
             let waiting: Vec<usize> = (0..self.chats.len()).filter(|&i| i != self.active && self.chats[i].confirm.is_some()).collect();
             if let Some(&i) = waiting.first() {

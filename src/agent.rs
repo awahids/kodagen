@@ -111,6 +111,8 @@ It has the same tools (except task) and returns only its final answer. Give it a
 pub struct Job {
     pub provider: Provider,
     pub workdir: PathBuf,
+    /// Extra folders the tools may also use, by absolute path (like Claude Code's /add-dir).
+    pub extra_dirs: Vec<PathBuf>,
     pub history: Vec<Msg>,
     pub auto_approve: bool,
     /// A subagent: no streaming to the UI and no further `task` calls.
@@ -169,7 +171,7 @@ fn agent_loop(agent: &ureq::Agent, job: &mut Job, send: &dyn Fn(Event)) -> Strin
         for c in calls {
             let summary = format!("{prefix}{} {}", c.name, short(&c.args.to_string(), 300));
             send(Event::ToolCall(summary));
-            let diff = proposed_diff(&job.workdir, &c);
+            let diff = proposed_diff(&job.workdir, &job.extra_dirs, &c);
             let needs_ok = matches!(c.name.as_str(), "write_file" | "edit_file" | "run_command");
             let allowed = !needs_ok || job.auto_approve || {
                 let (otx, orx): (Sender<Approval>, Receiver<Approval>) = std::sync::mpsc::channel();
@@ -189,7 +191,7 @@ fn agent_loop(agent: &ureq::Agent, job: &mut Job, send: &dyn Fn(Event)) -> Strin
             } else if c.name == "load_skill" {
                 load_skill(job, c.args.get("name").and_then(Value::as_str).unwrap_or(""))
             } else {
-                exec_tool(&job.workdir, &c.name, &c.args)
+                exec_tool(&job.workdir, &job.extra_dirs, &c.name, &c.args)
             };
             if let (Ok(_), Some(d)) = (&result, diff) {
                 send(Event::Diff(d));
@@ -218,6 +220,7 @@ fn run_subagent(agent: &ureq::Agent, parent: &mut Job, task: &Call, send: &dyn F
     let mut job = Job {
         provider: parent.provider.clone(),
         workdir: parent.workdir.clone(),
+        extra_dirs: parent.extra_dirs.clone(),
         history: vec![Msg::User(arg("prompt"))],
         auto_approve: parent.auto_approve,
         sub: true,
@@ -291,6 +294,10 @@ fn for_each_sse(r: impl BufRead, mut on: impl FnMut(Value) -> Result<(), String>
 
 fn system_prompt(job: &Job) -> String {
     let mut p = format!("{SYSTEM}{}\nOS: {}", job.workdir.display(), std::env::consts::OS);
+    if !job.extra_dirs.is_empty() {
+        let dirs: Vec<String> = job.extra_dirs.iter().map(|d| d.display().to_string()).collect();
+        p.push_str(&format!("\nYou may also read and write in these extra folders (use absolute paths): {}", dirs.join(", ")));
+    }
     if !job.sub {
         p.push_str("\nFor large or separable sub-tasks (e.g. researching a part of the codebase), use the task tool to keep your own context small.");
     }
@@ -512,9 +519,9 @@ fn parse_openai_stream(r: impl BufRead, on_text: &mut dyn FnMut(&str)) -> Result
 // ---------- diff ----------
 
 /// The diff a write_file/edit_file call would make, computed before it runs.
-fn proposed_diff(workdir: &Path, c: &Call) -> Option<String> {
+fn proposed_diff(workdir: &Path, extra: &[PathBuf], c: &Call) -> Option<String> {
     let a = |k: &str| c.args.get(k).and_then(Value::as_str);
-    let path = resolve(workdir, a("path")?).ok()?;
+    let path = resolve(workdir, extra, a("path")?).ok()?;
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let new = match c.name.as_str() {
         "write_file" => a("content")?.to_string(),
@@ -592,7 +599,8 @@ pub fn line_diff(old: &str, new: &str) -> String {
 // ---------- tools ----------
 
 /// Resolve a path inside the working directory; refuse anything that escapes it.
-fn resolve(workdir: &Path, p: &str) -> Result<PathBuf, String> {
+/// Relative paths resolve inside `workdir`; absolute ones must be inside `workdir` or one of `extra`.
+fn resolve(workdir: &Path, extra: &[PathBuf], p: &str) -> Result<PathBuf, String> {
     let mut out = workdir.to_path_buf();
     for comp in Path::new(p).components() {
         use std::path::Component::*;
@@ -606,19 +614,24 @@ fn resolve(workdir: &Path, p: &str) -> Result<PathBuf, String> {
             }
             RootDir | Prefix(_) => {
                 let abs = PathBuf::from(p);
-                return if abs.starts_with(workdir) { Ok(abs) } else { Err("path absolut di luar working directory".into()) };
+                let ok = abs.starts_with(workdir) || extra.iter().any(|d| abs.starts_with(d));
+                return if ok && !abs.components().any(|c| c == ParentDir) {
+                    Ok(abs)
+                } else {
+                    Err("path absolut di luar working directory dan folder tambahan".into())
+                };
             }
         }
     }
     if out.starts_with(workdir) { Ok(out) } else { Err("path keluar dari working directory".into()) }
 }
 
-pub fn exec_tool(workdir: &Path, name: &str, args: &Value) -> Result<String, String> {
+pub fn exec_tool(workdir: &Path, extra: &[PathBuf], name: &str, args: &Value) -> Result<String, String> {
     let arg = |k: &str| args.get(k).and_then(Value::as_str).ok_or(format!("argumen '{k}' wajib"));
     match name {
-        "read_file" => std::fs::read_to_string(resolve(workdir, arg("path")?)?).map_err(|e| e.to_string()),
+        "read_file" => std::fs::read_to_string(resolve(workdir, extra, arg("path")?)?).map_err(|e| e.to_string()),
         "write_file" => {
-            let p = resolve(workdir, arg("path")?)?;
+            let p = resolve(workdir, extra, arg("path")?)?;
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -626,7 +639,7 @@ pub fn exec_tool(workdir: &Path, name: &str, args: &Value) -> Result<String, Str
             Ok(format!("Tersimpan: {}", p.display()))
         }
         "edit_file" => {
-            let p = resolve(workdir, arg("path")?)?;
+            let p = resolve(workdir, extra, arg("path")?)?;
             let src = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
             let old = arg("old_text")?;
             match src.matches(old).count() {
@@ -639,7 +652,7 @@ pub fn exec_tool(workdir: &Path, name: &str, args: &Value) -> Result<String, Str
             }
         }
         "list_dir" => {
-            let p = resolve(workdir, args.get("path").and_then(Value::as_str).unwrap_or("."))?;
+            let p = resolve(workdir, extra, args.get("path").and_then(Value::as_str).unwrap_or("."))?;
             let mut names: Vec<String> = std::fs::read_dir(p)
                 .map_err(|e| e.to_string())?
                 .flatten()
@@ -680,13 +693,18 @@ mod tests {
         let dir = std::env::temp_dir().join("kodagen_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(resolve(&dir, "../etc/passwd").is_err());
-        assert!(resolve(&dir, "/etc/passwd").is_err());
-        assert!(resolve(&dir, "a/../b.txt").is_ok());
-        exec_tool(&dir, "write_file", &json!({"path":"x/a.txt","content":"hello world"})).unwrap();
-        exec_tool(&dir, "edit_file", &json!({"path":"x/a.txt","old_text":"world","new_text":"rust"})).unwrap();
-        assert_eq!(exec_tool(&dir, "read_file", &json!({"path":"x/a.txt"})).unwrap(), "hello rust");
-        assert!(exec_tool(&dir, "run_command", &json!({"command":"echo hi"})).unwrap().contains("hi"));
+        assert!(resolve(&dir, &[], "../etc/passwd").is_err());
+        assert!(resolve(&dir, &[], "/etc/passwd").is_err());
+        assert!(resolve(&dir, &[], "a/../b.txt").is_ok());
+        // Extra folders: absolute paths inside them are allowed, `..` escapes are not.
+        let extra = [PathBuf::from("/etc")];
+        assert!(resolve(&dir, &extra, "/etc/hosts").is_ok());
+        assert!(resolve(&dir, &extra, "/etc/../root/x").is_err());
+        assert!(resolve(&dir, &extra, "/usr/x").is_err());
+        exec_tool(&dir, &[], "write_file", &json!({"path":"x/a.txt","content":"hello world"})).unwrap();
+        exec_tool(&dir, &[], "edit_file", &json!({"path":"x/a.txt","old_text":"world","new_text":"rust"})).unwrap();
+        assert_eq!(exec_tool(&dir, &[], "read_file", &json!({"path":"x/a.txt"})).unwrap(), "hello rust");
+        assert!(exec_tool(&dir, &[], "run_command", &json!({"command":"echo hi"})).unwrap().contains("hi"));
     }
 
     #[test]

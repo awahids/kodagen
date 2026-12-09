@@ -5,7 +5,7 @@ Ditulis dengan Rust + egui: satu file executable (~16 MB), tanpa browser atau No
 
 ## Fitur
 - Chat dengan agent yang bisa memakai tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `run_command`, `load_skill`, `task`.
-- Agent bekerja di satu **folder kerja**: ketik di kolom "Folder", klik **📁 Pilih…** untuk dialog folder, atau **🕘** untuk 8 folder terakhir. Path di luar folder itu ditolak.
+- **Project** di sidebar, seperti Claude Code: klik **＋** di sebelah "PROJECT" untuk menambah folder, klik nama project (›) untuk membuka/menutup daftar sesinya, arahkan mouse ke project lalu **＋** untuk sesi baru di folder itu atau **✕** untuk menghapusnya dari daftar (file tidak ikut terhapus). Daftar project dan status buka/tutupnya tersimpan. Agent hanya boleh menyentuh file di folder project, plus **folder tambahan** yang bisa ditambah per sesi lewat tombol **📁** di atas chat (seperti `/add-dir`).
 - Konfirmasi sebelum menulis/mengedit file atau menjalankan perintah: **Izinkan**, **Izinkan semua (tugas ini)** (tidak bertanya lagi sampai agent selesai), atau **Tolak**. Bisa dimatikan permanen dengan "Auto-setujui".
 - **Tampilan diff**: setiap `write_file`/`edit_file` menampilkan baris yang dihapus (merah) dan ditambah (hijau), di dialog izin dan di log chat.
 - **Streaming**: jawaban muncul bertahap untuk semua provider.
@@ -31,9 +31,9 @@ Ditulis dengan Rust + egui: satu file executable (~16 MB), tanpa browser atau No
   ---
   Kamu reviewer kode. Jangan menulis atau mengedit file. Laporkan temuan dengan path:baris.
   ```
-- **Multi-sesi**: beberapa chat jalan bersamaan, masing-masing dengan agent, folder kerja, dan statusnya sendiri. Daftar **SESI AKTIF** di sidebar berfungsi seperti tab: klik untuk pindah, **✕** untuk menutup (sesi yang sedang jalan tidak bisa ditutup). **Ctrl+T** chat baru, **Ctrl+1…9** pindah sesi. Sesi di background tetap jalan; ikonnya berputar saat bekerja dan jadi **!** kuning saat menunggu izin, ditambah tombol "🛡 N sesi menunggu izin" di atas. Permintaan izin tampil di atas kolom input (bukan pop-up), jadi sesi lain tetap bisa dibuka.
+- **Multi-sesi**: beberapa chat jalan bersamaan, masing-masing dengan agent, folder, dan statusnya sendiri. Sesi tampil di bawah project-nya: klik untuk pindah, **✕** untuk menutup (sesi yang sedang jalan tidak bisa ditutup). **Ctrl+T** chat baru di project yang sama, **Ctrl+1…9** pindah sesi. Sesi di background tetap jalan; ikonnya berputar saat bekerja dan jadi **!** kuning saat menunggu izin, ditambah tombol "🛡 N sesi menunggu izin" di atas. Permintaan izin tampil di atas kolom input (bukan pop-up), jadi sesi lain tetap bisa dibuka.
 - **Auto-update**: saat dibuka, Kodagen mengecek rilis terbaru di GitHub (`awahids/kodagen`, ubah `REPO` di `src/update.rs`). Kalau ada versi lebih baru, muncul kartu **⬆ Versi baru** di sidebar: **Update sekarang** mengunduh binary untuk OS Anda, mengganti file aplikasi, lalu **Mulai ulang**. Cek manual dan opsi mematikannya ada di ⚙ Pengaturan.
-- **Riwayat percakapan** tersimpan otomatis setelah setiap jawaban. Klik percakapan di daftar **RIWAYAT** untuk melanjutkannya (dibuka di sesi baru, folder kerjanya ikut dipulihkan), atau 🗑 untuk menghapus.
+- **Riwayat percakapan** tersimpan otomatis setelah setiap jawaban dan tampil (abu-abu) di bawah project-nya. Klik untuk melanjutkan, atau 🗑 untuk menghapus. Sesi dari folder yang bukan project lagi ada di grup **LAINNYA**.
 - Multi-provider, pilih dari dropdown:
   - **Anthropic** (Messages API) — default `claude-opus-5-5`
   - **OpenAI**, **Gemini** (endpoint OpenAI-compatible), **OpenRouter**
@@ -69,7 +69,7 @@ Binary dari Actions tidak ditandatangani. Update dari dalam aplikasi tidak kena 
 
 ## Pemakaian
 1. Klik **⚙ Pengaturan**, isi API key untuk provider yang mau dipakai (ubah model jika perlu).
-2. Pilih provider di dropdown, isi **Folder** dengan path proyek Anda.
+2. Pilih provider di dropdown, tambah folder proyek Anda lewat **＋** di sebelah "PROJECT".
 3. Ketik perintah, misalnya "buat script python hello world lalu jalankan", tekan **Ctrl+Enter**.
 4. Setujui/tolak setiap aksi tulis file atau perintah shell yang diminta agent.
 
