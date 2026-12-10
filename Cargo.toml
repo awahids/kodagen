@@ -1,11 +1,17 @@
 [package]
 name = "kodagen"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.23.1"
 eframe = { version = "0.38.0", features = ["persistence"] }
+egui-phosphor = "0.15.0"
 egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
+globset = "0.4.22"
+ignore = "0.4.35"
+png = "0.18.1"
+regex = "1.13.2"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

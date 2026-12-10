@@ -46,7 +46,9 @@ pub fn project_root(workdir: &Path) -> PathBuf {
 /// All skills and agents, global then project; a project item hides a global one with the same name.
 pub fn list(workdir: &Path) -> Vec<Item> {
     let mut out: Vec<Item> = vec![];
-    let roots = [global_root().map(|r| (r, true)), Some((project_root(workdir), false))];
+    // A chat without a project (empty workdir) only sees the global items.
+    let project = Some(workdir).filter(|w| !w.as_os_str().is_empty()).map(|w| (project_root(w), false));
+    let roots = [global_root().map(|r| (r, true)), project];
     for (root, global) in roots.into_iter().flatten() {
         for e in std::fs::read_dir(root.join("skills")).into_iter().flatten().flatten() {
             let path = e.path().join("SKILL.md");
@@ -77,6 +79,83 @@ pub fn list(workdir: &Path) -> Vec<Item> {
 /// Enabled items of one kind.
 pub fn enabled(workdir: &Path, kind: Kind, disabled: &[String]) -> Vec<Item> {
     list(workdir).into_iter().filter(|i| i.kind == kind && !disabled.contains(&i.key())).collect()
+}
+
+// ---------- project instructions ----------
+
+/// Looked up in the project folder; the first one that exists is used.
+const INSTRUCTION_FILES: [&str; 3] = ["KODAGEN.md", "AGENTS.md", "CLAUDE.md"];
+const MAX_INSTRUCTIONS: usize = 20_000;
+
+/// Instruction files that apply to `workdir`: the global `~/.kodagen/KODAGEN.md`, then the first of
+/// KODAGEN.md / AGENTS.md / CLAUDE.md in the project folder. (label, path)
+pub fn instruction_files(workdir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = vec![];
+    if let Some(g) = global_root().map(|r| r.join("KODAGEN.md")).filter(|p| p.is_file()) {
+        out.push(("~/.kodagen/KODAGEN.md".to_string(), g));
+    }
+    if !workdir.as_os_str().is_empty()
+        && let Some(f) = INSTRUCTION_FILES.iter().find(|f| workdir.join(f).is_file())
+    {
+        out.push((f.to_string(), workdir.join(f)));
+    }
+    out
+}
+
+/// (label, text) of each instruction file, text capped so a huge file can't eat the context.
+pub fn instructions(workdir: &Path) -> Vec<(String, String)> {
+    instruction_files(workdir)
+        .into_iter()
+        .filter_map(|(label, p)| {
+            let text = std::fs::read_to_string(p).ok()?;
+            let text = text.trim();
+            (!text.is_empty()).then(|| (label, text.chars().take(MAX_INSTRUCTIONS).collect()))
+        })
+        .collect()
+}
+
+// ---------- custom slash commands ----------
+
+/// `<root>/commands/<name>.md`: a saved prompt run with `/<name> args`; `$ARGUMENTS` is replaced by the args.
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+}
+
+impl Command {
+    pub fn prompt(&self, args: &str) -> String {
+        if self.body.contains("$ARGUMENTS") {
+            self.body.replace("$ARGUMENTS", args)
+        } else if args.is_empty() {
+            self.body.clone()
+        } else {
+            format!("{}\n\n{args}", self.body)
+        }
+    }
+}
+
+/// Global commands, then project ones; a project command hides a global one with the same name.
+pub fn commands(workdir: &Path) -> Vec<Command> {
+    let mut out: Vec<Command> = vec![];
+    let project = Some(workdir).filter(|w| !w.as_os_str().is_empty()).map(project_root);
+    for root in [global_root(), project].into_iter().flatten() {
+        for e in std::fs::read_dir(root.join("commands")).into_iter().flatten().flatten() {
+            let path = e.path();
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if path.extension().is_none_or(|x| x != "md") || name.is_empty() || name.contains(char::is_whitespace) {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let (_, description) = front_matter(&text, &name);
+                out.retain(|c| c.name != name);
+                out.push(Command { name, description, body: strip_front(&text).trim().to_string() });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// Reads `name:` and `description:` from a `---` front-matter block; name falls back to `fallback`.
@@ -226,6 +305,27 @@ mod tests {
             Source::Git { url: "https://github.com/acme/skills".into(), subdir: "pdf/tools".into() }
         );
         assert_eq!(parse_source("git@host:x/y.git"), Source::Git { url: "git@host:x/y.git".into(), subdir: "".into() });
+    }
+
+    #[test]
+    fn instructions_and_commands() {
+        let work = std::env::temp_dir().join("kodagen_instr_test");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join(".kodagen/commands")).unwrap();
+        assert!(instruction_files(&work).iter().all(|(l, _)| l.starts_with('~')));
+        std::fs::write(work.join("CLAUDE.md"), "pakai tab").unwrap();
+        std::fs::write(work.join("AGENTS.md"), "pakai spasi").unwrap();
+        let got = instructions(&work);
+        assert_eq!(got.last().unwrap(), &("AGENTS.md".to_string(), "pakai spasi".to_string())); // first match wins
+        assert!(instructions(Path::new("")).iter().all(|(l, _)| l.starts_with('~')));
+
+        std::fs::write(work.join(".kodagen/commands/fix.md"), "---\ndescription: Perbaiki bug\n---\nPerbaiki: $ARGUMENTS dengan hati-hati").unwrap();
+        std::fs::write(work.join(".kodagen/commands/tes.md"), "Jalankan semua tes").unwrap();
+        let cmds: Vec<_> = commands(&work).into_iter().filter(|c| c.name == "fix" || c.name == "tes").collect();
+        assert_eq!(cmds[0].description, "Perbaiki bug");
+        assert_eq!(cmds[0].prompt("bug login"), "Perbaiki: bug login dengan hati-hati");
+        assert_eq!(cmds[1].prompt(""), "Jalankan semua tes");
+        assert_eq!(cmds[1].prompt("cepat"), "Jalankan semua tes\n\ncepat");
     }
 
     #[test]

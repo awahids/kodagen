@@ -152,14 +152,14 @@ impl State {
         match self {
             State::Checking(rx, manual) => match rx.try_recv() {
                 Ok(Ok(Some(r))) => *self = State::Available(r),
-                Ok(Ok(None)) if *manual => *self = State::Note(format!("Kodagen v{CURRENT} sudah versi terbaru.")),
-                Ok(Err(e)) if *manual => *self = State::Note(format!("Cek update gagal: {e}")),
+                Ok(Ok(None)) if *manual => *self = State::Note(crate::trf!("Kodagen v{CURRENT} sudah versi terbaru.", "Kodagen v{CURRENT} is up to date.")),
+                Ok(Err(e)) if *manual => *self = State::Note(crate::trf!("Cek update gagal: {e}", "Update check failed: {e}")),
                 Ok(_) => *self = State::Idle,
                 Err(_) => {}
             },
             State::Installing(rx) => match rx.try_recv() {
                 Ok(Ok(exe)) => *self = State::Installed(exe),
-                Ok(Err(e)) => *self = State::Note(format!("Update gagal: {e}")),
+                Ok(Err(e)) => *self = State::Note(crate::trf!("Update gagal: {e}", "Update failed: {e}")),
                 Err(_) => {}
             },
             _ => {}
@@ -168,15 +168,15 @@ impl State {
             return;
         }
         let mut next = None;
-        crate::card(theme::ACCENT_BG).show(ui, |ui| {
+        crate::card(theme::accent_bg()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             match self {
                 State::Available(r) => {
-                    ui.label(egui::RichText::new(format!("⬆ Versi baru v{} tersedia", r.version)).strong().color(egui::Color32::WHITE));
-                    ui.label(egui::RichText::new(format!("Sekarang v{CURRENT}")).small().color(theme::MUTED));
+                    ui.label(egui::RichText::new(format!("{} {}", egui_phosphor::regular::ARROW_CIRCLE_UP, crate::trf!("Versi baru v{} tersedia", "New version v{} available", r.version))).strong().color(theme::on_accent()));
+                    ui.label(egui::RichText::new(crate::trf!("Sekarang v{CURRENT}", "Current v{CURRENT}")).small().color(theme::muted()));
                     ui.horizontal(|ui| {
                         if let Some(url) = &r.asset {
-                            if ui.add(crate::accent_button("Update sekarang")).clicked() {
+                            if ui.add(crate::accent_button(crate::tr("Update sekarang", "Update now"))).clicked() {
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 let (url, ctx) = (url.clone(), ctx.clone());
                                 std::thread::spawn(move || {
@@ -185,10 +185,10 @@ impl State {
                                 });
                                 next = Some(State::Installing(rx));
                             }
-                        } else if ui.button("Buka halaman rilis").on_hover_text(format!("Tidak ada file {} di rilis ini", asset_name())).clicked() {
+                        } else if ui.button(crate::tr("Buka halaman rilis", "Open release page")).on_hover_text(crate::trf!("Tidak ada file {} di rilis ini", "No {} file in this release", asset_name())).clicked() {
                             ctx.open_url(egui::OpenUrl::new_tab(&r.page));
                         }
-                        if ui.button("Nanti").clicked() {
+                        if ui.button(crate::tr("Nanti", "Later")).clicked() {
                             next = Some(State::Idle);
                         }
                     });
@@ -196,19 +196,19 @@ impl State {
                 State::Installing(_) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Mengunduh update…");
+                        ui.label(crate::tr("Mengunduh update…", "Downloading update…"));
                     });
                 }
                 State::Installed(exe) => {
-                    ui.label(egui::RichText::new("✓ Update terpasang").strong().color(theme::GREEN));
-                    if ui.add(crate::accent_button("Mulai ulang Kodagen")).clicked() && std::process::Command::new(&*exe).spawn().is_ok()
+                    ui.label(egui::RichText::new(format!("{} {}", egui_phosphor::regular::CHECK_CIRCLE, crate::tr("Update terpasang", "Update installed"))).strong().color(theme::green()));
+                    if ui.add(crate::accent_button(crate::tr("Mulai ulang Kodagen", "Restart Kodagen"))).clicked() && std::process::Command::new(&*exe).spawn().is_ok()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
                 State::Note(msg) => {
                     ui.label(msg.as_str());
-                    if ui.small_button("Tutup").clicked() {
+                    if ui.small_button(crate::tr("Tutup", "Close")).clicked() {
                         next = Some(State::Idle);
                     }
                 }
